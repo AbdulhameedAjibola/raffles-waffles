@@ -6,7 +6,7 @@ import { AppError } from "@/lib/raffle-service";
 export async function POST(request: Request) {
   try {
     const body = await parseJsonBody<{ email: string; password: string }>(request);
-    const user = authenticateUser({
+    const user = await authenticateUser({
       email: body.email,
       password: body.password,
     });
@@ -19,7 +19,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const session = createSession(user.id);
+    const session = await createSession(user.id);
     await setSessionCookie(session.token);
 
     return NextResponse.json({ user });

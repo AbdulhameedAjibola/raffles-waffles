@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import mysql, { type Pool, type PoolOptions } from "mysql2/promise";
-import { getDb } from "./db";
 
 let cachedPool: Pool | null = null;
 let cachedPoolSignature: string | null = null;
@@ -106,32 +105,22 @@ export interface DatabaseHealthStatus {
 
 export async function checkDatabaseHealth(): Promise<DatabaseHealthStatus> {
   const timestamp = new Date().toISOString();
-
-  if (isMysqlConfigured()) {
-    try {
-      const pool = getMysqlPool();
-      await pool.query("SELECT 1 AS ok");
-      return { ok: true, driver: "mysql", timestamp };
-    } catch (err) {
-      return {
-        ok: false,
-        driver: "mysql",
-        timestamp,
-        error: err instanceof Error ? err.message : "MySQL connectivity check failed.",
-      };
-    }
-  }
+  const driver: "mysql" | "sqlite" = isMysqlConfigured() ? "mysql" : "sqlite";
 
   try {
-    const db = getDb();
-    db.prepare("SELECT 1 AS ok").get();
-    return { ok: true, driver: "sqlite", timestamp };
+    const { getDbExecutor } = await import("./database");
+    const db = await getDbExecutor();
+    await db.queryOne("SELECT 1 AS ok");
+    return { ok: true, driver: db.driver, timestamp };
   } catch (err) {
     return {
       ok: false,
-      driver: "sqlite",
+      driver,
       timestamp,
-      error: err instanceof Error ? err.message : "SQLite connectivity check failed.",
+      error:
+        err instanceof Error
+          ? err.message
+          : `${driver === "mysql" ? "MySQL" : "SQLite"} connectivity check failed.`,
     };
   }
 }
@@ -148,7 +137,12 @@ export async function applyMysqlSchema(): Promise<{ statementsExecuted: number }
   const statements = strippedSql
     .split(/;\s*(?:\r?\n|$)/)
     .map((stmt) => stmt.trim())
-    .filter((stmt) => stmt.length > 0);
+    .filter((stmt) => {
+      if (stmt.length === 0) return false;
+      if (/^CREATE\s+DATABASE\b/i.test(stmt)) return false;
+      if (/^USE\s+/i.test(stmt)) return false;
+      return true;
+    });
 
   const pool = getMysqlPool();
   const conn = await pool.getConnection();

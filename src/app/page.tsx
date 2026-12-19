@@ -3,9 +3,12 @@ import { listDrawWinners, listRaffles } from "@/lib/raffle-service";
 
 export const dynamic = "force-dynamic";
 
-export default function HomePage() {
-  const raffles = listRaffles({ status: "all" });
-  const recentWinners = listDrawWinners().slice(0, 3);
+export default async function HomePage() {
+  const [raffles, winners] = await Promise.all([
+    listRaffles({ status: "all" }),
+    listDrawWinners(),
+  ]);
+  const recentWinners = winners.slice(0, 3);
 
   const itemListJsonLd = {
     "@context": "https://schema.org",

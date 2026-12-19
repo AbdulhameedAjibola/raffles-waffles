@@ -7,7 +7,11 @@ import {
   generateId,
   generateTransactionReference,
 } from "./crypto-utils";
-import { getDb } from "./db";
+import {
+  getDbExecutor,
+  withTransaction,
+  type DbExecutor,
+} from "./database";
 import {
   HOST_ID_TYPES,
   KOLOPASS_DURATION_DAYS,
@@ -182,13 +186,16 @@ export interface PurchaseResult {
   transactions: Transaction[];
 }
 
-function grantKoloPassAutoEntriesForUser(
-  db: ReturnType<typeof getDb>,
+async function grantKoloPassAutoEntriesForUser(
+  tx: DbExecutor,
   userId: string,
   nowIso: string
-): number {
-  const activeRaffles = db
-    .prepare(`
+): Promise<number> {
+  const activeRaffles = await tx.query<{
+    id: string;
+    max_tickets: number | null;
+  }>(
+    `
       SELECT r.id, r.max_tickets
       FROM raffles r
       WHERE r.status = 'active'
@@ -200,38 +207,36 @@ function grantKoloPassAutoEntriesForUser(
             AND t.user_id = ?
             AND t.payment_method = 'kolopass_auto'
         )
-    `)
-    .all(nowIso, userId, userId) as unknown as Array<{
-    id: string;
-    max_tickets: number | null;
-  }>;
-
-  const insertTicket = db.prepare(`
-    INSERT INTO tickets (
-      id, raffle_id, user_id, ticket_number, ticket_code,
-      amount_paid_ngn, payment_method, created_at
-    ) VALUES (?, ?, ?, ?, ?, 0, 'kolopass_auto', ?)
-  `);
+    `,
+    [nowIso, userId, userId]
+  );
 
   let entered = 0;
   for (const r of activeRaffles) {
-    const countRow = db
-      .prepare(
-        "SELECT COUNT(*) AS count, COALESCE(MAX(ticket_number), 0) AS max_num FROM tickets WHERE raffle_id = ?"
-      )
-      .get(r.id) as { count: number; max_num: number };
-    const sold = Number(countRow.count);
+    const countRow = await tx.queryOne<{ count: number; max_num: number }>(
+      "SELECT COUNT(*) AS count, COALESCE(MAX(ticket_number), 0) AS max_num FROM tickets WHERE raffle_id = ?",
+      [r.id]
+    );
+    const sold = Number(countRow?.count ?? 0);
     if (r.max_tickets !== null && sold >= Number(r.max_tickets)) {
       continue;
     }
-    const nextNumber = Number(countRow.max_num) + 1;
-    insertTicket.run(
-      generateId("tkt"),
-      r.id,
-      userId,
-      nextNumber,
-      formatTicketCode(r.id, nextNumber),
-      nowIso
+    const nextNumber = Number(countRow?.max_num ?? 0) + 1;
+    await tx.execute(
+      `
+        INSERT INTO tickets (
+          id, raffle_id, user_id, ticket_number, ticket_code,
+          amount_paid_ngn, payment_method, created_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 'kolopass_auto', ?)
+      `,
+      [
+        generateId("tkt"),
+        r.id,
+        userId,
+        nextNumber,
+        formatTicketCode(r.id, nextNumber),
+        nowIso,
+      ]
     );
     entered += 1;
   }
@@ -239,29 +244,23 @@ function grantKoloPassAutoEntriesForUser(
   return entered;
 }
 
-function grantKoloPassAutoEntriesForNewRaffle(
-  db: ReturnType<typeof getDb>,
+async function grantKoloPassAutoEntriesForNewRaffle(
+  tx: DbExecutor,
   raffleId: string,
   hostId: string,
   maxTickets: number | null,
   nowIso: string
-): number {
-  const activeMembers = db
-    .prepare(`
+): Promise<number> {
+  const activeMembers = await tx.query<{ id: string }>(
+    `
       SELECT id FROM users
       WHERE pass_expires_at IS NOT NULL
         AND pass_expires_at > ?
         AND id != ?
       ORDER BY created_at ASC
-    `)
-    .all(nowIso, hostId) as unknown as Array<{ id: string }>;
-
-  const insertTicket = db.prepare(`
-    INSERT INTO tickets (
-      id, raffle_id, user_id, ticket_number, ticket_code,
-      amount_paid_ngn, payment_method, created_at
-    ) VALUES (?, ?, ?, ?, ?, 0, 'kolopass_auto', ?)
-  `);
+    `,
+    [nowIso, hostId]
+  );
 
   let nextNumber = 0;
   for (const member of activeMembers) {
@@ -269,13 +268,21 @@ function grantKoloPassAutoEntriesForNewRaffle(
       break;
     }
     nextNumber += 1;
-    insertTicket.run(
-      generateId("tkt"),
-      raffleId,
-      member.id,
-      nextNumber,
-      formatTicketCode(raffleId, nextNumber),
-      nowIso
+    await tx.execute(
+      `
+        INSERT INTO tickets (
+          id, raffle_id, user_id, ticket_number, ticket_code,
+          amount_paid_ngn, payment_method, created_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 'kolopass_auto', ?)
+      `,
+      [
+        generateId("tkt"),
+        raffleId,
+        member.id,
+        nextNumber,
+        formatTicketCode(raffleId, nextNumber),
+        nowIso,
+      ]
     );
   }
   return nextNumber;
@@ -299,15 +306,18 @@ function slugify(title: string): string {
   return `${base || "raffle"}-${suffix}`;
 }
 
-function hydrateDrawResults(raffleIds: string[]): Map<string, DrawResult> {
+async function hydrateDrawResults(
+  raffleIds: string[]
+): Promise<Map<string, DrawResult>> {
   const map = new Map<string, DrawResult>();
   if (raffleIds.length === 0) return map;
 
-  const db = getDb();
+  const db = await getDbExecutor();
   const placeholders = raffleIds.map(() => "?").join(", ");
-  const rows = db
-    .prepare(`SELECT * FROM draw_results WHERE raffle_id IN (${placeholders})`)
-    .all(...raffleIds) as unknown as DrawResult[];
+  const rows = await db.query<DrawResult>(
+    `SELECT * FROM draw_results WHERE raffle_id IN (${placeholders})`,
+    raffleIds
+  );
 
   for (const row of rows) {
     map.set(row.raffle_id, {
@@ -320,10 +330,18 @@ function hydrateDrawResults(raffleIds: string[]): Map<string, DrawResult> {
 }
 
 function parseRaffleImages(
-  imagesJson: string | null | undefined,
+  imagesJson: string | string[] | null | undefined,
   fallbackImageUrl: string
 ): string[] {
-  if (imagesJson) {
+  if (Array.isArray(imagesJson)) {
+    const cleaned = imagesJson.filter(
+      (item): item is string =>
+        typeof item === "string" && item.trim().length > 0
+    );
+    if (cleaned.length > 0) {
+      return cleaned;
+    }
+  } else if (imagesJson) {
     try {
       const parsed: unknown = JSON.parse(imagesJson);
       if (Array.isArray(parsed)) {
@@ -375,20 +393,19 @@ function mapRaffleSummary(
   };
 }
 
-export function settleExpiredRaffles(): number {
-  const db = getDb();
+export async function settleExpiredRaffles(): Promise<number> {
+  const db = await getDbExecutor();
   const nowIso = new Date().toISOString();
 
-  const expired = db
-    .prepare(
-      `SELECT id FROM raffles WHERE status = 'active' AND ends_at <= ?`
-    )
-    .all(nowIso) as unknown as Array<{ id: string }>;
+  const expired = await db.query<{ id: string }>(
+    `SELECT id FROM raffles WHERE status = 'active' AND ends_at <= ?`,
+    [nowIso]
+  );
 
   let settledCount = 0;
   for (const row of expired) {
     try {
-      drawRaffleWinner(row.id, null);
+      await drawRaffleWinner(row.id, null);
       settledCount += 1;
     } catch {
       // Ignore concurrent settlement races
@@ -405,9 +422,11 @@ export interface ListRafflesFilters {
   hostId?: string;
 }
 
-export function listRaffles(filters: ListRafflesFilters = {}): RaffleSummary[] {
-  settleExpiredRaffles();
-  const db = getDb();
+export async function listRaffles(
+  filters: ListRafflesFilters = {}
+): Promise<RaffleSummary[]> {
+  await settleExpiredRaffles();
+  const db = await getDbExecutor();
 
   const whereClauses: string[] = [];
   const params: Array<string | number> = [];
@@ -417,7 +436,11 @@ export function listRaffles(filters: ListRafflesFilters = {}): RaffleSummary[] {
     params.push(filters.status);
   }
 
-  if (filters.category && filters.category !== "all" && filters.category !== "All") {
+  if (
+    filters.category &&
+    filters.category !== "all" &&
+    filters.category !== "All"
+  ) {
     whereClauses.push("r.category = ?");
     params.push(filters.category);
   }
@@ -457,8 +480,8 @@ export function listRaffles(filters: ListRafflesFilters = {}): RaffleSummary[] {
       break;
   }
 
-  const rows = db
-    .prepare(`
+  const rows = await db.query<RawRaffleWithHost>(
+    `
       SELECT
         r.*,
         u.name AS host_name,
@@ -470,21 +493,34 @@ export function listRaffles(filters: ListRafflesFilters = {}): RaffleSummary[] {
       JOIN users u ON u.id = r.host_id
       LEFT JOIN tickets t ON t.raffle_id = r.id
       ${whereSql}
-      GROUP BY r.id
+      GROUP BY r.id, u.id
       ORDER BY ${orderSql}
-    `)
-    .all(...params) as unknown as RawRaffleWithHost[];
+    `,
+    params
+  );
 
-  const drawMap = hydrateDrawResults(rows.map((r) => r.id));
+  const drawMap = await hydrateDrawResults(rows.map((r) => r.id));
   return rows.map((row) => mapRaffleSummary(row, drawMap));
 }
 
-export function listDrawWinners(): WinnerLedgerItem[] {
-  settleExpiredRaffles();
-  const db = getDb();
+export async function listDrawWinners(): Promise<WinnerLedgerItem[]> {
+  await settleExpiredRaffles();
+  const db = await getDbExecutor();
 
-  const rows = db
-    .prepare(`
+  const rows = await db.query<
+    DrawResult & {
+      raffle_slug: string;
+      raffle_title: string;
+      raffle_category: string;
+      raffle_city: string;
+      raffle_image_url: string;
+      raffle_retail_value_ngn: number;
+      raffle_entry_fee_ngn: number;
+      host_name: string;
+      host_verified: number;
+    }
+  >(
+    `
       SELECT
         d.*,
         r.slug AS raffle_slug,
@@ -500,20 +536,8 @@ export function listDrawWinners(): WinnerLedgerItem[] {
       JOIN raffles r ON r.id = d.raffle_id
       JOIN users u ON u.id = r.host_id
       ORDER BY d.drawn_at DESC
-    `)
-    .all() as unknown as Array<
-    DrawResult & {
-      raffle_slug: string;
-      raffle_title: string;
-      raffle_category: string;
-      raffle_city: string;
-      raffle_image_url: string;
-      raffle_retail_value_ngn: number;
-      raffle_entry_fee_ngn: number;
-      host_name: string;
-      host_verified: number;
-    }
-  >;
+    `
+  );
 
   return rows.map((row) => ({
     draw: {
@@ -545,15 +569,15 @@ export function listDrawWinners(): WinnerLedgerItem[] {
   }));
 }
 
-export function getRaffleBySlug(
+export async function getRaffleBySlug(
   slugOrId: string,
   currentUserId?: string | null
-): RaffleDetail | null {
-  settleExpiredRaffles();
-  const db = getDb();
+): Promise<RaffleDetail | null> {
+  await settleExpiredRaffles();
+  const db = await getDbExecutor();
 
-  const row = db
-    .prepare(`
+  const row = await db.queryOne<RawRaffleWithHost>(
+    `
       SELECT
         r.*,
         u.name AS host_name,
@@ -565,18 +589,19 @@ export function getRaffleBySlug(
       JOIN users u ON u.id = r.host_id
       LEFT JOIN tickets t ON t.raffle_id = r.id
       WHERE r.slug = ? OR r.id = ?
-      GROUP BY r.id
+      GROUP BY r.id, u.id
       LIMIT 1
-    `)
-    .get(slugOrId, slugOrId) as unknown as RawRaffleWithHost | undefined;
+    `,
+    [slugOrId, slugOrId]
+  );
 
   if (!row) return null;
 
-  const drawMap = hydrateDrawResults([row.id]);
+  const drawMap = await hydrateDrawResults([row.id]);
   const summary = mapRaffleSummary(row, drawMap);
 
-  const recentEntrants = db
-    .prepare(`
+  const recentEntrants = await db.query<RecentEntrant>(
+    `
       SELECT
         u.id AS user_id,
         u.name AS name,
@@ -587,20 +612,22 @@ export function getRaffleBySlug(
       FROM tickets t
       JOIN users u ON u.id = t.user_id
       WHERE t.raffle_id = ?
-      GROUP BY u.id
+      GROUP BY u.id, u.name, u.city
       ORDER BY last_entered_at DESC
       LIMIT 12
-    `)
-    .all(row.id) as unknown as RecentEntrant[];
+    `,
+    [row.id]
+  );
 
   const userTickets = currentUserId
-    ? (db
-        .prepare(`
+    ? await db.query<Ticket>(
+        `
           SELECT * FROM tickets
           WHERE raffle_id = ? AND user_id = ?
           ORDER BY ticket_number ASC
-        `)
-        .all(row.id, currentUserId) as unknown as Ticket[])
+        `,
+        [row.id, currentUserId]
+      )
     : [];
 
   return {
@@ -617,10 +644,10 @@ export function getRaffleBySlug(
   };
 }
 
-export function createRaffle(
+export async function createRaffle(
   userId: string,
   input: CreateRaffleInput
-): RaffleSummary {
+): Promise<RaffleSummary> {
   const parsed = createRaffleSchema.safeParse(input);
   if (!parsed.success) {
     const firstIssue = parsed.error.issues[0];
@@ -632,14 +659,19 @@ export function createRaffle(
   }
 
   const data = parsed.data;
-  const db = getDb();
+  const db = await getDbExecutor();
 
-  const user = db
-    .prepare("SELECT * FROM users WHERE id = ?")
-    .get(userId) as unknown as UserRow | undefined;
+  const user = await db.queryOne<UserRow>(
+    "SELECT * FROM users WHERE id = ?",
+    [userId]
+  );
 
   if (!user) {
-    throw new AppError("Account not found. Sign in to host a raffle.", 401, "UNAUTHORIZED");
+    throw new AppError(
+      "Account not found. Sign in to host a raffle.",
+      401,
+      "UNAUTHORIZED"
+    );
   }
 
   if (!hasActivePass(user)) {
@@ -674,62 +706,59 @@ export function createRaffle(
   const id = generateId("raf");
   const slug = slugify(data.title);
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.prepare(`
-      INSERT INTO raffles (
-        id, slug, host_id, title, description, category, condition, city,
-        image_url, images_json, retail_value_ngn, entry_fee_ngn, max_tickets,
-        starts_at, ends_at, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
-    `).run(
-      id,
-      slug,
-      userId,
-      data.title,
-      data.description,
-      data.category,
-      data.condition,
-      data.city,
-      primaryImageUrl,
-      imagesJson,
-      data.retail_value_ngn,
-      data.entry_fee_ngn,
-      data.max_tickets ?? null,
-      startsAt,
-      endsAt,
-      startsAt
+  await withTransaction(async (tx) => {
+    await tx.execute(
+      `
+        INSERT INTO raffles (
+          id, slug, host_id, title, description, category, \`condition\`, city,
+          image_url, images_json, retail_value_ngn, entry_fee_ngn, max_tickets,
+          starts_at, ends_at, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+      `,
+      [
+        id,
+        slug,
+        userId,
+        data.title,
+        data.description,
+        data.category,
+        data.condition,
+        data.city,
+        primaryImageUrl,
+        imagesJson,
+        data.retail_value_ngn,
+        data.entry_fee_ngn,
+        data.max_tickets ?? null,
+        startsAt,
+        endsAt,
+        startsAt,
+      ]
     );
 
     if (user.role !== "host") {
-      db.prepare("UPDATE users SET role = 'host' WHERE id = ?").run(userId);
+      await tx.execute("UPDATE users SET role = 'host' WHERE id = ?", [userId]);
     }
 
-    grantKoloPassAutoEntriesForNewRaffle(
-      db,
+    await grantKoloPassAutoEntriesForNewRaffle(
+      tx,
       id,
       userId,
       data.max_tickets ?? null,
       startsAt
     );
+  });
 
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
-
-  const created = getRaffleBySlug(slug, userId);
+  const created = await getRaffleBySlug(slug, userId);
   if (!created) {
     throw new AppError("Failed to load created raffle.", 500, "INTERNAL_ERROR");
   }
   return created;
 }
 
-export function purchasePassAndTickets(
+export async function purchasePassAndTickets(
   userId: string,
   input: PurchaseInput
-): PurchaseResult {
+): Promise<PurchaseResult> {
   const parsed = purchaseInputSchema.safeParse(input);
   if (!parsed.success) {
     const firstIssue = parsed.error.issues[0];
@@ -762,29 +791,37 @@ export function purchasePassAndTickets(
     );
   }
 
-  const db = getDb();
   const now = new Date();
   const nowIso = now.toISOString();
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const user = db
-      .prepare("SELECT * FROM users WHERE id = ?")
-      .get(userId) as unknown as UserRow | undefined;
+  return withTransaction(async (tx) => {
+    const user = await tx.queryOne<UserRow>(
+      "SELECT * FROM users WHERE id = ?",
+      [userId]
+    );
 
     if (!user) {
-      throw new AppError("Account not found. Sign in to continue.", 401, "UNAUTHORIZED");
+      throw new AppError(
+        "Account not found. Sign in to continue.",
+        401,
+        "UNAUTHORIZED"
+      );
     }
 
     let raffle: RaffleRow | undefined;
     if (wantsTickets) {
       const lookup = data.raffleId || data.raffleSlug || "";
-      raffle = db
-        .prepare("SELECT * FROM raffles WHERE id = ? OR slug = ? LIMIT 1")
-        .get(lookup, lookup) as unknown as RaffleRow | undefined;
+      raffle = await tx.queryOne<RaffleRow>(
+        "SELECT * FROM raffles WHERE id = ? OR slug = ? LIMIT 1",
+        [lookup, lookup]
+      );
 
       if (!raffle) {
-        throw new AppError("This raffle could not be found.", 404, "RAFFLE_NOT_FOUND");
+        throw new AppError(
+          "This raffle could not be found.",
+          404,
+          "RAFFLE_NOT_FOUND"
+        );
       }
 
       if (raffle.status !== "active") {
@@ -812,14 +849,16 @@ export function purchasePassAndTickets(
         );
       }
 
-      const countRow = db
-        .prepare(
-          "SELECT COUNT(*) AS count, COALESCE(MAX(ticket_number), 0) AS max_num FROM tickets WHERE raffle_id = ?"
-        )
-        .get(raffle.id) as { count: number; max_num: number };
+      const countRow = await tx.queryOne<{ count: number; max_num: number }>(
+        "SELECT COUNT(*) AS count, COALESCE(MAX(ticket_number), 0) AS max_num FROM tickets WHERE raffle_id = ?",
+        [raffle.id]
+      );
 
-      const sold = Number(countRow.count);
-      if (raffle.max_tickets !== null && sold + quantity > Number(raffle.max_tickets)) {
+      const sold = Number(countRow?.count ?? 0);
+      if (
+        raffle.max_tickets !== null &&
+        sold + quantity > Number(raffle.max_tickets)
+      ) {
         const remaining = Math.max(0, Number(raffle.max_tickets) - sold);
         throw new AppError(
           remaining === 0
@@ -863,25 +902,20 @@ export function purchasePassAndTickets(
       ).toISOString();
     }
 
-    db.prepare(
-      "UPDATE users SET wallet_balance_ngn = ?, pass_expires_at = ? WHERE id = ?"
-    ).run(updatedWalletBalance, nextPassExpiresAt, userId);
+    await tx.execute(
+      "UPDATE users SET wallet_balance_ngn = ?, pass_expires_at = ? WHERE id = ?",
+      [updatedWalletBalance, nextPassExpiresAt, userId]
+    );
 
     const createdTransactions: Transaction[] = [];
-    const insertTx = db.prepare(`
-      INSERT INTO transactions (
-        id, user_id, type, amount_ngn, payment_method,
-        reference, description, raffle_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
 
-    const recordTransaction = (
+    const recordTransaction = async (
       type: Transaction["type"],
       amountNgn: number,
       description: string,
       raffleId: string | null
-    ): Transaction => {
-      const tx: Transaction = {
+    ): Promise<Transaction> => {
+      const txRecord: Transaction = {
         id: generateId("tx"),
         user_id: userId,
         type,
@@ -892,23 +926,31 @@ export function purchasePassAndTickets(
         raffle_id: raffleId,
         created_at: nowIso,
       };
-      insertTx.run(
-        tx.id,
-        tx.user_id,
-        tx.type,
-        tx.amount_ngn,
-        tx.payment_method,
-        tx.reference,
-        tx.description,
-        tx.raffle_id,
-        tx.created_at
+      await tx.execute(
+        `
+          INSERT INTO transactions (
+            id, user_id, type, amount_ngn, payment_method,
+            reference, description, raffle_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        [
+          txRecord.id,
+          txRecord.user_id,
+          txRecord.type,
+          txRecord.amount_ngn,
+          txRecord.payment_method,
+          txRecord.reference,
+          txRecord.description,
+          txRecord.raffle_id,
+          txRecord.created_at,
+        ]
       );
-      createdTransactions.push(tx);
-      return tx;
+      createdTransactions.push(txRecord);
+      return txRecord;
     };
 
     if (walletTopupNgn > 0) {
-      recordTransaction(
+      await recordTransaction(
         "wallet_topup",
         walletTopupNgn,
         `Wallet top-up via ${formatPaymentMethodLabel(data.paymentMethod)}`,
@@ -918,14 +960,14 @@ export function purchasePassAndTickets(
 
     let autoEnteredRafflesCount = 0;
     if (wantsPass) {
-      recordTransaction(
+      await recordTransaction(
         "pass_purchase",
         KOLOPASS_FEE_NGN,
         `KoloPass ${KOLOPASS_DURATION_DAYS}-day membership (auto-enters every live draw)`,
         null
       );
-      autoEnteredRafflesCount = grantKoloPassAutoEntriesForUser(
-        db,
+      autoEnteredRafflesCount = await grantKoloPassAutoEntriesForUser(
+        tx,
         userId,
         nowIso
       );
@@ -933,19 +975,12 @@ export function purchasePassAndTickets(
 
     const createdTickets: Ticket[] = [];
     if (raffle && quantity > 0) {
-      const maxRow = db
-        .prepare(
-          "SELECT COALESCE(MAX(ticket_number), 0) AS max_num FROM tickets WHERE raffle_id = ?"
-        )
-        .get(raffle.id) as { max_num: number };
+      const maxRow = await tx.queryOne<{ max_num: number }>(
+        "SELECT COALESCE(MAX(ticket_number), 0) AS max_num FROM tickets WHERE raffle_id = ?",
+        [raffle.id]
+      );
 
-      let nextNumber = Number(maxRow.max_num);
-      const insertTicket = db.prepare(`
-        INSERT INTO tickets (
-          id, raffle_id, user_id, ticket_number, ticket_code,
-          amount_paid_ngn, payment_method, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+      let nextNumber = Number(maxRow?.max_num ?? 0);
 
       for (let i = 0; i < quantity; i++) {
         nextNumber += 1;
@@ -959,20 +994,28 @@ export function purchasePassAndTickets(
           payment_method: data.paymentMethod,
           created_at: nowIso,
         };
-        insertTicket.run(
-          ticket.id,
-          ticket.raffle_id,
-          ticket.user_id,
-          ticket.ticket_number,
-          ticket.ticket_code,
-          ticket.amount_paid_ngn,
-          ticket.payment_method,
-          ticket.created_at
+        await tx.execute(
+          `
+            INSERT INTO tickets (
+              id, raffle_id, user_id, ticket_number, ticket_code,
+              amount_paid_ngn, payment_method, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+          [
+            ticket.id,
+            ticket.raffle_id,
+            ticket.user_id,
+            ticket.ticket_number,
+            ticket.ticket_code,
+            ticket.amount_paid_ngn,
+            ticket.payment_method,
+            ticket.created_at,
+          ]
         );
         createdTickets.push(ticket);
       }
 
-      recordTransaction(
+      await recordTransaction(
         "ticket_purchase",
         ticketsCost,
         `${quantity} ticket${quantity === 1 ? "" : "s"} for ${raffle.title}`,
@@ -980,11 +1023,14 @@ export function purchasePassAndTickets(
       );
     }
 
-    const updatedUserRow = db
-      .prepare("SELECT * FROM users WHERE id = ?")
-      .get(userId) as unknown as UserRow;
+    const updatedUserRow = await tx.queryOne<UserRow>(
+      "SELECT * FROM users WHERE id = ?",
+      [userId]
+    );
 
-    db.exec("COMMIT");
+    if (!updatedUserRow) {
+      throw new AppError("Failed to reload updated account.", 500, "INTERNAL_ERROR");
+    }
 
     const receiptReference =
       createdTransactions[createdTransactions.length - 1]?.reference ??
@@ -1001,44 +1047,39 @@ export function purchasePassAndTickets(
       receiptReference,
       transactions: createdTransactions,
     };
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  });
 }
 
-export function activateKoloPass(
+export async function activateKoloPass(
   userId: string,
   paymentMethod: PaymentMethod = "wallet"
-): PurchaseResult {
+): Promise<PurchaseResult> {
   return purchasePassAndTickets(userId, {
     includePass: true,
     paymentMethod,
   });
 }
 
-export function topUpWallet(
+export async function topUpWallet(
   userId: string,
   amountNgn: number,
   paymentMethod: Exclude<PaymentMethod, "wallet"> = "bank_transfer"
-): PurchaseResult {
+): Promise<PurchaseResult> {
   return purchasePassAndTickets(userId, {
     walletTopupNgn: amountNgn,
     paymentMethod,
   });
 }
 
-export function drawRaffleWinner(
+export async function drawRaffleWinner(
   raffleIdOrSlug: string,
   actorUserId: string | null = null
-): DrawResult | null {
-  const db = getDb();
-
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const raffle = db
-      .prepare("SELECT * FROM raffles WHERE id = ? OR slug = ? LIMIT 1")
-      .get(raffleIdOrSlug, raffleIdOrSlug) as unknown as RaffleRow | undefined;
+): Promise<DrawResult | null> {
+  return withTransaction(async (tx) => {
+    const raffle = await tx.queryOne<RaffleRow>(
+      "SELECT * FROM raffles WHERE id = ? OR slug = ? LIMIT 1",
+      [raffleIdOrSlug, raffleIdOrSlug]
+    );
 
     if (!raffle) {
       throw new AppError("Raffle not found.", 404, "RAFFLE_NOT_FOUND");
@@ -1068,24 +1109,24 @@ export function drawRaffleWinner(
       );
     }
 
-    const tickets = db
-      .prepare(`
+    const tickets = await tx.query<
+      Ticket & { entrant_name: string; entrant_city: string }
+    >(
+      `
         SELECT t.*, u.name AS entrant_name, u.city AS entrant_city
         FROM tickets t
         JOIN users u ON u.id = t.user_id
         WHERE t.raffle_id = ?
         ORDER BY t.ticket_number ASC
-      `)
-      .all(raffle.id) as unknown as Array<
-      Ticket & { entrant_name: string; entrant_city: string }
-    >;
+      `,
+      [raffle.id]
+    );
 
     if (tickets.length === 0) {
       if (actorUserId === null) {
-        db.prepare("UPDATE raffles SET status = 'closed' WHERE id = ?").run(
-          raffle.id
-        );
-        db.exec("COMMIT");
+        await tx.execute("UPDATE raffles SET status = 'closed' WHERE id = ?", [
+          raffle.id,
+        ]);
         return null;
       }
       throw new AppError(
@@ -1121,51 +1162,57 @@ export function drawRaffleWinner(
       drawn_at: drawnAt,
     };
 
-    db.prepare(`
-      INSERT INTO draw_results (
-        id, raffle_id, winning_ticket_id, winning_ticket_code,
-        winner_user_id, winner_name, winner_city, total_tickets,
-        winning_index, server_seed, verification_hash, drawn_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      drawResult.id,
-      drawResult.raffle_id,
-      drawResult.winning_ticket_id,
-      drawResult.winning_ticket_code,
-      drawResult.winner_user_id,
-      drawResult.winner_name,
-      drawResult.winner_city,
-      drawResult.total_tickets,
-      drawResult.winning_index,
-      drawResult.server_seed,
-      drawResult.verification_hash,
-      drawResult.drawn_at
+    await tx.execute(
+      `
+        INSERT INTO draw_results (
+          id, raffle_id, winning_ticket_id, winning_ticket_code,
+          winner_user_id, winner_name, winner_city, total_tickets,
+          winning_index, server_seed, verification_hash, drawn_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      [
+        drawResult.id,
+        drawResult.raffle_id,
+        drawResult.winning_ticket_id,
+        drawResult.winning_ticket_code,
+        drawResult.winner_user_id,
+        drawResult.winner_name,
+        drawResult.winner_city,
+        drawResult.total_tickets,
+        drawResult.winning_index,
+        drawResult.server_seed,
+        drawResult.verification_hash,
+        drawResult.drawn_at,
+      ]
     );
 
-    db.prepare("UPDATE raffles SET status = 'drawn' WHERE id = ?").run(raffle.id);
+    await tx.execute("UPDATE raffles SET status = 'drawn' WHERE id = ?", [
+      raffle.id,
+    ]);
 
-    db.exec("COMMIT");
     return drawResult;
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  });
 }
 
-export function getUserDashboard(userId: string): UserDashboardData {
-  settleExpiredRaffles();
-  const db = getDb();
+export async function getUserDashboard(
+  userId: string
+): Promise<UserDashboardData> {
+  await settleExpiredRaffles();
+  const db = await getDbExecutor();
 
-  const userRow = db
-    .prepare("SELECT * FROM users WHERE id = ?")
-    .get(userId) as unknown as UserRow | undefined;
+  const userRow = await db.queryOne<UserRow>(
+    "SELECT * FROM users WHERE id = ?",
+    [userId]
+  );
 
   if (!userRow) {
     throw new AppError("Account not found.", 404, "USER_NOT_FOUND");
   }
 
-  const tickets = db
-    .prepare(`
+  const tickets = await db.query<
+    Omit<UserTicketWithRaffle, "is_winner"> & { is_winner: number }
+  >(
+    `
       SELECT
         t.*,
         r.slug AS raffle_slug,
@@ -1180,23 +1227,25 @@ export function getUserDashboard(userId: string): UserDashboardData {
       LEFT JOIN draw_results d ON d.raffle_id = r.id
       WHERE t.user_id = ?
       ORDER BY t.created_at DESC, t.ticket_number DESC
-    `)
-    .all(userId) as unknown as Array<
-    Omit<UserTicketWithRaffle, "is_winner"> & { is_winner: number }
-  >;
+    `,
+    [userId]
+  );
 
-  const hostedRaffles = listRaffles({ hostId: userId, sort: "newest" });
-  const allWinners = listDrawWinners();
+  const [hostedRaffles, allWinners, transactions] = await Promise.all([
+    listRaffles({ hostId: userId, sort: "newest" }),
+    listDrawWinners(),
+    db.query<Transaction>(
+      `
+        SELECT * FROM transactions
+        WHERE user_id = ?
+        ORDER BY created_at DESC
+        LIMIT 100
+      `,
+      [userId]
+    ),
+  ]);
+
   const wins = allWinners.filter((w) => w.draw.winner_user_id === userId);
-
-  const transactions = db
-    .prepare(`
-      SELECT * FROM transactions
-      WHERE user_id = ?
-      ORDER BY created_at DESC
-      LIMIT 100
-    `)
-    .all(userId) as unknown as Transaction[];
 
   return {
     user: toPublicUser(userRow),
@@ -1216,19 +1265,22 @@ export function getUserDashboard(userId: string): UserDashboardData {
   };
 }
 
-export function getHostVerification(userId: string): HostVerification | null {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT * FROM host_verifications WHERE user_id = ? LIMIT 1")
-    .get(userId) as unknown as HostVerification | undefined;
+export async function getHostVerification(
+  userId: string
+): Promise<HostVerification | null> {
+  const db = await getDbExecutor();
+  const row = await db.queryOne<HostVerification>(
+    "SELECT * FROM host_verifications WHERE user_id = ? LIMIT 1",
+    [userId]
+  );
 
   return row ?? null;
 }
 
-export function submitHostVerification(
+export async function submitHostVerification(
   userId: string,
   input: SubmitHostVerificationInput
-): { verification: HostVerification; user: PublicUser } {
+): Promise<{ verification: HostVerification; user: PublicUser }> {
   const parsed = hostVerificationSchema.safeParse(input);
   if (!parsed.success) {
     const firstIssue = parsed.error.issues[0];
@@ -1240,11 +1292,12 @@ export function submitHostVerification(
   }
 
   const data = parsed.data;
-  const db = getDb();
+  const db = await getDbExecutor();
 
-  const user = db
-    .prepare("SELECT * FROM users WHERE id = ?")
-    .get(userId) as unknown as UserRow | undefined;
+  const user = await db.queryOne<UserRow>(
+    "SELECT * FROM users WHERE id = ?",
+    [userId]
+  );
 
   if (!user) {
     throw new AppError(
@@ -1260,79 +1313,90 @@ export function submitHostVerification(
   const verifiedAt = manualReview ? null : nowIso;
   const idNumberLast4 = data.id_number.slice(-4).toUpperCase();
 
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const existing = db
-      .prepare("SELECT id FROM host_verifications WHERE user_id = ? LIMIT 1")
-      .get(userId) as { id: string } | undefined;
+  return withTransaction(async (tx) => {
+    const existing = await tx.queryOne<{ id: string }>(
+      "SELECT id FROM host_verifications WHERE user_id = ? LIMIT 1",
+      [userId]
+    );
 
     if (existing) {
-      db.prepare(`
-        UPDATE host_verifications
-        SET full_name = ?,
-            phone = ?,
-            id_type = ?,
-            id_number_last4 = ?,
-            pickup_address = ?,
-            city = ?,
-            status = ?,
-            verified_at = ?
-        WHERE user_id = ?
-      `).run(
-        data.full_name,
-        data.phone,
-        data.id_type,
-        idNumberLast4,
-        data.pickup_address,
-        data.city,
-        status,
-        verifiedAt,
-        userId
+      await tx.execute(
+        `
+          UPDATE host_verifications
+          SET full_name = ?,
+              phone = ?,
+              id_type = ?,
+              id_number_last4 = ?,
+              pickup_address = ?,
+              city = ?,
+              status = ?,
+              verified_at = ?
+          WHERE user_id = ?
+        `,
+        [
+          data.full_name,
+          data.phone,
+          data.id_type,
+          idNumberLast4,
+          data.pickup_address,
+          data.city,
+          status,
+          verifiedAt,
+          userId,
+        ]
       );
     } else {
-      db.prepare(`
-        INSERT INTO host_verifications (
-          id, user_id, full_name, phone, id_type, id_number_last4,
-          pickup_address, city, status, verified_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        generateId("hvf"),
-        userId,
-        data.full_name,
-        data.phone,
-        data.id_type,
-        idNumberLast4,
-        data.pickup_address,
-        data.city,
-        status,
-        verifiedAt,
-        nowIso
+      await tx.execute(
+        `
+          INSERT INTO host_verifications (
+            id, user_id, full_name, phone, id_type, id_number_last4,
+            pickup_address, city, status, verified_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        [
+          generateId("hvf"),
+          userId,
+          data.full_name,
+          data.phone,
+          data.id_type,
+          idNumberLast4,
+          data.pickup_address,
+          data.city,
+          status,
+          verifiedAt,
+          nowIso,
+        ]
       );
     }
 
-    db.prepare("UPDATE users SET is_verified_host = ? WHERE id = ?").run(
+    await tx.execute("UPDATE users SET is_verified_host = ? WHERE id = ?", [
       manualReview ? 0 : 1,
-      userId
+      userId,
+    ]);
+
+    const verification = await tx.queryOne<HostVerification>(
+      "SELECT * FROM host_verifications WHERE user_id = ? LIMIT 1",
+      [userId]
     );
 
-    const verification = db
-      .prepare("SELECT * FROM host_verifications WHERE user_id = ? LIMIT 1")
-      .get(userId) as unknown as HostVerification;
+    const updatedUser = await tx.queryOne<UserRow>(
+      "SELECT * FROM users WHERE id = ?",
+      [userId]
+    );
 
-    const updatedUser = db
-      .prepare("SELECT * FROM users WHERE id = ?")
-      .get(userId) as unknown as UserRow;
-
-    db.exec("COMMIT");
+    if (!verification || !updatedUser) {
+      throw new AppError(
+        "Failed to reload host verification status.",
+        500,
+        "INTERNAL_ERROR"
+      );
+    }
 
     return {
       verification,
       user: toPublicUser(updatedUser),
     };
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  });
 }
 
 function formatPaymentMethodLabel(method: PaymentMethod): string {

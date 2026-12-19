@@ -18,7 +18,7 @@ export async function POST(
     }
 
     const { slug } = await context.params;
-    const drawResult = drawRaffleWinner(slug, user.id);
+    const drawResult = await drawRaffleWinner(slug, user.id);
 
     return NextResponse.json({ draw_result: drawResult });
   } catch (err) {

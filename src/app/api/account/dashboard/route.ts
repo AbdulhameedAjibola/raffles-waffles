@@ -14,7 +14,7 @@ export async function GET() {
       );
     }
 
-    const dashboard = getUserDashboard(user.id);
+    const dashboard = await getUserDashboard(user.id);
     return NextResponse.json(dashboard);
   } catch (err) {
     return handleApiError(err);

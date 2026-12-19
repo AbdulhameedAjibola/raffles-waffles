@@ -7,7 +7,7 @@ export async function POST(request: Request) {
   try {
     const body = await parseJsonBody<{ persona?: string; email?: string }>(request);
     const identifier = body.persona || body.email || "";
-    const user = getDemoUser(identifier);
+    const user = await getDemoUser(identifier);
 
     if (!user) {
       throw new AppError(
@@ -17,7 +17,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const session = createSession(user.id);
+    const session = await createSession(user.id);
     await setSessionCookie(session.token);
 
     return NextResponse.json({ user });

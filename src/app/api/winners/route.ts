@@ -4,7 +4,7 @@ import { listDrawWinners } from "@/lib/raffle-service";
 
 export async function GET() {
   try {
-    const winners = listDrawWinners();
+    const winners = await listDrawWinners();
     return NextResponse.json({ winners });
   } catch (err) {
     return handleApiError(err);

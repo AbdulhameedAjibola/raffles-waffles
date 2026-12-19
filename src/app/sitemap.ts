@@ -5,8 +5,8 @@ const BASE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://kolodraw.ng";
 
 export const dynamic = "force-dynamic";
 
-export default function sitemap(): MetadataRoute.Sitemap {
-  const raffles = listRaffles({ status: "all" });
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  const raffles = await listRaffles({ status: "all" });
 
   const staticRoutes: MetadataRoute.Sitemap = [
     {

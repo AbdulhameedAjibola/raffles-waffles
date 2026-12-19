@@ -10,7 +10,7 @@ export async function GET(
   try {
     const { slug } = await context.params;
     const user = await getCurrentUser();
-    const raffle = getRaffleBySlug(slug, user?.id ?? null);
+    const raffle = await getRaffleBySlug(slug, user?.id ?? null);
 
     if (!raffle) {
       throw new AppError("Raffle not found.", 404, "RAFFLE_NOT_FOUND");

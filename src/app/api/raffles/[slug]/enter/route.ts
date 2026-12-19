@@ -25,7 +25,7 @@ export async function POST(
       paymentMethod?: PaymentMethod;
     }>(request);
 
-    const result = purchasePassAndTickets(user.id, {
+    const result = await purchasePassAndTickets(user.id, {
       raffleSlug: slug,
       quantity: body.quantity ?? 1,
       includePass: Boolean(body.includePass),

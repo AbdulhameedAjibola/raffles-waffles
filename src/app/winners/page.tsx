@@ -14,8 +14,8 @@ export const metadata: Metadata = {
     "See who just won phones, laptops, gadgets, and gifts on KoloDraw from tickets starting at ₦50. Enter a live draw today and you could be next.",
 };
 
-export default function WinnersPage() {
-  const winners = listDrawWinners();
+export default async function WinnersPage() {
+  const winners = await listDrawWinners();
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">

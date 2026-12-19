@@ -11,14 +11,14 @@ export async function POST(request: Request) {
       city?: string;
     }>(request);
 
-    const user = registerUser({
+    const user = await registerUser({
       name: body.name,
       email: body.email,
       password: body.password,
       city: body.city || "Lagos",
     });
 
-    const session = createSession(user.id);
+    const session = await createSession(user.id);
     await setSessionCookie(session.token);
 
     return NextResponse.json({ user }, { status: 201 });

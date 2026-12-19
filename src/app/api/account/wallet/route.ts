@@ -30,7 +30,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const result = topUpWallet(
+    const result = await topUpWallet(
       user.id,
       amount,
       body.paymentMethod ?? "bank_transfer"

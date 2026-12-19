@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { authenticateUser, getDemoUser, registerUser } from "./auth";
 import { computeDrawVerificationHash } from "./crypto-utils";
-import { closeDb, getDb } from "./db";
+import { getDbExecutor, resetDatabaseForTests } from "./database";
 import { checkDatabaseHealth } from "./mysql";
 import {
   AppError,
@@ -26,14 +26,14 @@ describe("KoloDraw backend domain services", () => {
   let dbPath: string;
 
   beforeEach(() => {
-    closeDb();
+    resetDatabaseForTests();
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "kolodraw-test-"));
     dbPath = path.join(tempDir, "test.db");
     process.env.KOLODRAW_DB_PATH = dbPath;
   });
 
   afterEach(() => {
-    closeDb();
+    resetDatabaseForTests();
     delete process.env.KOLODRAW_DB_PATH;
     try {
       fs.rmSync(tempDir, { recursive: true, force: true });
@@ -42,8 +42,8 @@ describe("KoloDraw backend domain services", () => {
     }
   });
 
-  it("seeds the iPhone 17 Pro Max (₦100, 10 days) and the already-drawn MacBook Air M3", () => {
-    const raffles = listRaffles({ status: "all" });
+  it("seeds the iPhone 17 Pro Max (₦100, 10 days) and the already-drawn MacBook Air M3", async () => {
+    const raffles = await listRaffles({ status: "all" });
     expect(raffles.length).toBe(6);
 
     const iphone = raffles.find((r) => r.title.includes("iPhone 17 Pro Max"));
@@ -88,7 +88,7 @@ describe("KoloDraw backend domain services", () => {
     expect(dr.verification_hash).toBe(recomputed);
 
     // Demo personas authenticate with KoloDraw2026!
-    const amina = authenticateUser({
+    const amina = await authenticateUser({
       email: "amina@kolodraw.ng",
       password: "KoloDraw2026!",
     });
@@ -96,36 +96,38 @@ describe("KoloDraw backend domain services", () => {
     expect(amina?.has_active_pass).toBe(true);
     expect(amina?.wallet_balance_ngn).toBe(12500);
     expect(amina?.is_verified_host).toBe(true);
-    expect(getHostVerification(amina!.id)?.status).toBe("approved");
+    expect((await getHostVerification(amina!.id))?.status).toBe("approved");
 
-    const chinedu = getDemoUser("chinedu");
+    const chinedu = await getDemoUser("chinedu");
     expect(chinedu?.is_verified_host).toBe(true);
-    expect(getHostVerification(chinedu!.id)?.status).toBe("approved");
+    expect((await getHostVerification(chinedu!.id))?.status).toBe("approved");
 
-    const tunde = getDemoUser("tunde");
+    const tunde = await getDemoUser("tunde");
     expect(tunde?.is_verified_host).toBe(false);
-    expect(getHostVerification(tunde!.id)).toBeNull();
+    expect(await getHostVerification(tunde!.id)).toBeNull();
   });
 
-  it("blocks a user without KoloPass from buying tickets unless includePass is true", () => {
-    const tunde = getDemoUser("tunde");
+  it("blocks a user without KoloPass from buying tickets unless includePass is true", async () => {
+    const tunde = await getDemoUser("tunde");
     expect(tunde).not.toBeNull();
     expect(tunde?.has_active_pass).toBe(false);
 
-    const iphone = getRaffleBySlug("iphone-17-pro-max-256gb-desert-titanium");
+    const iphone = await getRaffleBySlug(
+      "iphone-17-pro-max-256gb-desert-titanium"
+    );
     expect(iphone).not.toBeNull();
 
-    expect(() =>
+    await expect(
       purchasePassAndTickets(tunde!.id, {
         raffleId: iphone!.id,
         quantity: 3,
         includePass: false,
         paymentMethod: "wallet",
       })
-    ).toThrowError(AppError);
+    ).rejects.toThrowError(AppError);
 
     try {
-      purchasePassAndTickets(tunde!.id, {
+      await purchasePassAndTickets(tunde!.id, {
         raffleId: iphone!.id,
         quantity: 3,
         includePass: false,
@@ -138,15 +140,17 @@ describe("KoloDraw backend domain services", () => {
     }
   });
 
-  it("activates KoloPass and issues sequential ticket codes in one atomic bundled checkout", () => {
-    const tunde = getDemoUser("tunde")!;
+  it("activates KoloPass and issues sequential ticket codes in one atomic bundled checkout", async () => {
+    const tunde = (await getDemoUser("tunde"))!;
     expect(tunde.wallet_balance_ngn).toBe(2000);
     expect(tunde.has_active_pass).toBe(false);
 
-    const iphoneBefore = getRaffleBySlug("iphone-17-pro-max-256gb-desert-titanium")!;
+    const iphoneBefore = (await getRaffleBySlug(
+      "iphone-17-pro-max-256gb-desert-titanium"
+    ))!;
     const beforeSold = iphoneBefore.tickets_sold;
 
-    const result = purchasePassAndTickets(tunde.id, {
+    const result = await purchasePassAndTickets(tunde.id, {
       raffleSlug: iphoneBefore.slug,
       quantity: 5,
       includePass: true,
@@ -172,21 +176,22 @@ describe("KoloDraw backend domain services", () => {
       "ticket_purchase",
     ]);
 
-    const dashboard = getUserDashboard(tunde.id);
+    const dashboard = await getUserDashboard(tunde.id);
     // 5 free KoloPass auto-entries across all 5 active raffles + 5 paid iPhone tickets = 10 total tickets
     expect(dashboard.tickets.length).toBe(10);
     expect(dashboard.transactions.length).toBeGreaterThanOrEqual(3);
   });
 
-  it("rejects ticket entries on an expired raffle and auto-settles it on read", () => {
-    const chinedu = getDemoUser("chinedu")!;
-    const amina = getDemoUser("amina")!;
-    const db = getDb();
+  it("rejects ticket entries on an expired raffle and auto-settles it on read", async () => {
+    const chinedu = (await getDemoUser("chinedu"))!;
+    const amina = (await getDemoUser("amina"))!;
+    const db = await getDbExecutor();
 
     // Create a raffle and sell 2 tickets
-    const created = createRaffle(chinedu.id, {
+    const created = await createRaffle(chinedu.id, {
       title: "Sony WH-1000XM6 Wireless Headphones",
-      description: "Brand new noise-cancelling headphones sealed in box from Ikeja.",
+      description:
+        "Brand new noise-cancelling headphones sealed in box from Ikeja.",
       category: "Audio & Wearables",
       condition: "Brand New (Sealed)",
       city: "Ikeja, Lagos",
@@ -197,7 +202,7 @@ describe("KoloDraw backend domain services", () => {
       duration_days: 3,
     });
 
-    purchasePassAndTickets(amina.id, {
+    await purchasePassAndTickets(amina.id, {
       raffleId: created.id,
       quantity: 2,
       paymentMethod: "wallet",
@@ -205,22 +210,22 @@ describe("KoloDraw backend domain services", () => {
 
     // Force ends_at into the past
     const pastIso = new Date(Date.now() - 60_000).toISOString();
-    db.prepare("UPDATE raffles SET ends_at = ? WHERE id = ?").run(
+    await db.execute("UPDATE raffles SET ends_at = ? WHERE id = ?", [
       pastIso,
-      created.id
-    );
+      created.id,
+    ]);
 
     // Direct entry attempt must be rejected
-    expect(() =>
+    await expect(
       purchasePassAndTickets(amina.id, {
         raffleId: created.id,
         quantity: 1,
         paymentMethod: "wallet",
       })
-    ).toThrowError(/expired/i);
+    ).rejects.toThrowError(/expired/i);
 
     // Reading the raffle auto-settles it to 'drawn' with a valid winner
-    const settled = getRaffleBySlug(created.slug);
+    const settled = await getRaffleBySlug(created.slug);
     expect(settled?.status).toBe("drawn");
     expect(settled?.draw_result).not.toBeNull();
     // Winner must be one of the valid ticket holders (Amina or another auto-entered KoloPass member)
@@ -228,18 +233,22 @@ describe("KoloDraw backend domain services", () => {
     expect(settled?.draw_result?.total_tickets).toBeGreaterThanOrEqual(2);
   });
 
-  it("performs a provably fair cryptographic draw with SHA-256 verification and prevents double-draw", () => {
-    const chinedu = getDemoUser("chinedu")!;
-    const ps5 = getRaffleBySlug("playstation-5-slim-disc-edition-2-dualsense")!;
+  it("performs a provably fair cryptographic draw with SHA-256 verification and prevents double-draw", async () => {
+    const chinedu = (await getDemoUser("chinedu"))!;
+    const ps5 = (await getRaffleBySlug(
+      "playstation-5-slim-disc-edition-2-dualsense"
+    ))!;
     expect(ps5.status).toBe("active");
     expect(ps5.tickets_sold).toBeGreaterThan(0);
 
     // Non-host cannot trigger manual early draw
-    const amina = getDemoUser("amina")!;
-    expect(() => drawRaffleWinner(ps5.id, amina.id)).toThrowError(AppError);
+    const amina = (await getDemoUser("amina"))!;
+    await expect(drawRaffleWinner(ps5.id, amina.id)).rejects.toThrowError(
+      AppError
+    );
 
     // Host triggers cryptographic draw
-    const draw = drawRaffleWinner(ps5.id, chinedu.id);
+    const draw = await drawRaffleWinner(ps5.id, chinedu.id);
     expect(draw).not.toBeNull();
     expect(draw!.total_tickets).toBe(ps5.tickets_sold);
     expect(draw!.winning_index).toBeGreaterThanOrEqual(0);
@@ -257,7 +266,7 @@ describe("KoloDraw backend domain services", () => {
 
     // Second draw attempt must fail with ALREADY_DRAWN
     try {
-      drawRaffleWinner(ps5.id, chinedu.id);
+      await drawRaffleWinner(ps5.id, chinedu.id);
       expect.unreachable("Should not allow double-draw");
     } catch (err) {
       expect(err).toBeInstanceOf(AppError);
@@ -266,12 +275,12 @@ describe("KoloDraw backend domain services", () => {
     }
 
     // Appears in verified winners ledger
-    const winners = listDrawWinners();
+    const winners = await listDrawWinners();
     expect(winners.some((w) => w.raffle.id === ps5.id)).toBe(true);
   });
 
-  it("enforces KoloPass and host identity verification before creating a multi-image raffle", () => {
-    const newUser = registerUser({
+  it("enforces KoloPass and host identity verification before creating a multi-image raffle", async () => {
+    const newUser = await registerUser({
       name: "Funke Olawale",
       email: "funke@example.ng",
       password: "SecurePassword123",
@@ -300,7 +309,7 @@ describe("KoloDraw backend domain services", () => {
 
     // 1. Without KoloPass, creating a raffle is blocked with 403 KOLOPASS_REQUIRED
     try {
-      createRaffle(newUser.id, rafflePayload);
+      await createRaffle(newUser.id, rafflePayload);
       expect.unreachable("Should block hosting without KoloPass");
     } catch (err) {
       expect(err).toBeInstanceOf(AppError);
@@ -309,8 +318,8 @@ describe("KoloDraw backend domain services", () => {
     }
 
     // Top up wallet and activate KoloPass
-    topUpWallet(newUser.id, 3000, "bank_transfer");
-    const activation = purchasePassAndTickets(newUser.id, {
+    await topUpWallet(newUser.id, 3000, "bank_transfer");
+    const activation = await purchasePassAndTickets(newUser.id, {
       includePass: true,
       paymentMethod: "wallet",
     });
@@ -320,7 +329,7 @@ describe("KoloDraw backend domain services", () => {
 
     // 2. With active KoloPass but unverified host identity, blocked with 403 HOST_VERIFICATION_REQUIRED
     try {
-      createRaffle(newUser.id, rafflePayload);
+      await createRaffle(newUser.id, rafflePayload);
       expect.unreachable("Should block hosting before host KYC verification");
     } catch (err) {
       expect(err).toBeInstanceOf(AppError);
@@ -329,7 +338,7 @@ describe("KoloDraw backend domain services", () => {
     }
 
     // 3. Complete host identity verification
-    const kycResult = submitHostVerification(newUser.id, {
+    const kycResult = await submitHostVerification(newUser.id, {
       full_name: "Funke Olawale",
       phone: "0803 555 0199",
       id_type: "NIN",
@@ -345,7 +354,7 @@ describe("KoloDraw backend domain services", () => {
     expect(kycResult.user.is_verified_host).toBe(true);
 
     // 4. Now creating the raffle with 3 gallery images succeeds
-    const created = createRaffle(newUser.id, rafflePayload);
+    const created = await createRaffle(newUser.id, rafflePayload);
 
     expect(created.entry_fee_ngn).toBe(150);
     expect(created.max_tickets).toBe(4000);

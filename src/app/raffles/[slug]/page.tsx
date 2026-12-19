@@ -7,8 +7,9 @@ import { getRaffleBySlug, listRaffles } from "@/lib/raffle-service";
 
 export const dynamic = "force-dynamic";
 
-export function generateStaticParams(): Array<{ slug: string }> {
-  return listRaffles({ status: "all" }).map((raffle) => ({
+export async function generateStaticParams(): Promise<Array<{ slug: string }>> {
+  const raffles = await listRaffles({ status: "all" });
+  return raffles.map((raffle) => ({
     slug: raffle.slug,
   }));
 }
@@ -21,7 +22,7 @@ export async function generateMetadata({
   params,
 }: PageProps): Promise<Metadata> {
   const { slug } = await params;
-  const raffle = getRaffleBySlug(slug, null);
+  const raffle = await getRaffleBySlug(slug, null);
 
   if (!raffle) {
     return {
@@ -44,7 +45,7 @@ export default async function RaffleDetailPage({ params }: PageProps) {
   const { slug } = await params;
   const currentUser =
     process.env.STATIC_EXPORT === "1" ? null : await getCurrentUser();
-  const raffle = getRaffleBySlug(slug, currentUser?.id ?? null);
+  const raffle = await getRaffleBySlug(slug, currentUser?.id ?? null);
 
   if (!raffle) {
     notFound();

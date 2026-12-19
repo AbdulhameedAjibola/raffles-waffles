@@ -16,7 +16,7 @@ export async function POST(request: Request) {
     }
 
     const body = await parseJsonBody<{ paymentMethod?: PaymentMethod }>(request);
-    const result = activateKoloPass(user.id, body.paymentMethod ?? "wallet");
+    const result = await activateKoloPass(user.id, body.paymentMethod ?? "wallet");
 
     return NextResponse.json(result, { status: 201 });
   } catch (err) {

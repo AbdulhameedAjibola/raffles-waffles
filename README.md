@@ -1,18 +1,14 @@
 # KoloDraw
 
-**KoloDraw** is a Nigerian peer-to-peer raffle draw marketplace built with **Next.js 15 (App Router)**, **React 19**, **Tailwind CSS v4**, and **TypeScript**.
+**KoloDraw** is a Nigerian peer-to-peer raffle draw marketplace built with **Next.js 15 (App Router)**, **React 19**, **Tailwind CSS v4**, and **TypeScript**, backed by a unified async database layer supporting **MySQL 8+ (`mysql2/promise`)** in production and **SQLite (`node:sqlite`)** for zero-config local development.
 
 Members pay **₦500/month** for **KoloPass** to get automatically entered with 1 free ticket into every live draw, buy extra tickets from **₦50** to boost their odds, verify their identity to host their own draws, and inspect cryptographically verifiable draw results.
 
 ---
 
-## Live Interactive Preview (GitHub Pages)
+## Demo Accounts (Pre-Seeded on First Boot)
 
-Visit the static preview deployed automatically from `main`:
-
-**https://abdulhameedajibola.github.io/raffles-waffles/**
-
-In GitHub Pages static preview mode (`STATIC_EXPORT=1`), all interactive flows run directly in your browser using a `localStorage`-backed demo API (`src/lib/static-demo-api.ts`) pre-seeded with the same 3 demo personas and 6 raffle listings:
+On first run against an empty MySQL or SQLite database, KoloDraw automatically creates the schema and seeds 3 demo personas, 6 raffle listings (with multi-image galleries), tickets, and 1 already-drawn verified winner:
 
 - **Chinedu Okafor** (`chinedu@kolodraw.ng`) — Verified Host, active KoloPass, ₦45,000 wallet
 - **Amina Bello** (`amina@kolodraw.ng`) — Verified Host & active entrant, active KoloPass, ₦12,500 wallet
@@ -22,49 +18,30 @@ In GitHub Pages static preview mode (`STATIC_EXPORT=1`), all interactive flows r
 
 ---
 
-## Local Development (Full-Stack Mode)
+## Deploying to Vercel + MySQL (3 Steps)
 
-Requires **Node.js 22.5+** (Node 24 recommended, using built-in `node:sqlite` for zero-config local persistence).
+KoloDraw runs natively on **Vercel** with any managed **MySQL 8+** database (**Railway**, **Aiven**, **PlanetScale**, **AWS RDS**, or **DigitalOcean**).
 
-```bash
-npm install
-npm run dev
+### Step 1: Provision a MySQL 8+ Database
+
+Create a MySQL database on Railway, Aiven, or PlanetScale and copy its connection URI:
+
+```env
+DATABASE_URL="mysql://user:password@host:3306/database_name"
 ```
 
-Open **http://localhost:3000** in your browser. On first boot, KoloDraw automatically initializes and seeds the local SQLite database with the 3 demo personas, 6 raffles, tickets, and a concluded verified draw.
+*(You do not need to run migrations manually — on cold start, `src/lib/database.ts` automatically applies `db/schema.mysql.sql` with `CREATE TABLE IF NOT EXISTS` and seeds demo data if the `users` table is empty. You can also apply `db/schema.mysql.sql` manually via CLI if preferred.)*
 
-### Useful Scripts
+### Step 2: Import into Vercel & Set Environment Variables
 
-```bash
-npm run dev        # Start Next.js dev server on port 3000
-npm run typecheck  # Run TypeScript type check
-npm run test       # Run Vitest unit & service tests
-npm run build      # Production server build (full-stack mode)
-node scripts/build-pages.mjs  # Build static GitHub Pages bundle into out/
-```
-
----
-
-## Going Live with MySQL (Production)
-
-KoloDraw supports full-stack production deployments backed by **MySQL 8+** (`mysql2` driver) on platforms like **Vercel**, **Railway**, **Render**, or any Node.js host.
-
-### 1. Provision MySQL & Apply Schema
-
-Create a MySQL database (e.g., on Railway, PlanetScale, AWS RDS, or DigitalOcean) and apply the included schema:
-
-```bash
-mysql -h <host> -u <user> -p <database> < db/schema.mysql.sql
-```
-
-### 2. Configure Environment Variables
-
-Set either `DATABASE_URL` or individual MySQL variables in your deployment environment:
+1. Import this repository in the [Vercel Dashboard](https://vercel.com/new).
+2. In **Project Settings → Environment Variables**, add `DATABASE_URL` (or `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE`).
+3. Ensure Node.js version is **22.x** (configured automatically via `"engines": { "node": ">=22.5.0" }` in `package.json`).
 
 ```env
 DATABASE_URL="mysql://user:password@host:3306/kolodraw"
 
-# Or individual variables:
+# Or individual variables instead of DATABASE_URL:
 # MYSQL_HOST=host
 # MYSQL_PORT=3306
 # MYSQL_USER=user
@@ -75,19 +52,40 @@ DATABASE_URL="mysql://user:password@host:3306/kolodraw"
 # HOST_KYC_MANUAL_REVIEW=0
 ```
 
-### 3. Deploy to Vercel or Railway
+### Step 3: Deploy & Verify Health
 
-- **Vercel**: Import this repository, set `DATABASE_URL` in Project Settings → Environment Variables, and deploy. Verify connectivity at `GET /api/health`.
-- **Railway**: Connect the repository, add a Railway MySQL service, link `DATABASE_URL`, and deploy (`npm run build && npm run start`).
+Click **Deploy**. Once live, verify database connectivity at:
+
+```text
+GET https://<your-vercel-domain>/api/health
+```
+
+Expected response when MySQL is connected:
+
+```json
+{ "ok": true, "driver": "mysql", "timestamp": "..." }
+```
+
+*(If `DATABASE_URL` is not yet configured on Vercel, KoloDraw gracefully falls back to an ephemeral SQLite database at `/tmp/kolodraw.db` so previews work out of the box.)*
 
 ---
 
-## Static GitHub Pages Export
+## Local Development
 
-To test the GitHub Pages static bundle locally:
+Requires **Node.js 22.5+** (uses built-in `node:sqlite` at `data/kolodraw.db` when MySQL env vars are not set).
 
 ```bash
-node scripts/build-pages.mjs
+npm install
+npm run dev
 ```
 
-This script temporarily stashes server-only API routes, strips `force-dynamic` exports, runs `next build` with `STATIC_EXPORT=1` and `NEXT_PUBLIC_BASE_PATH=/raffles-waffles`, writes `out/.nojekyll`, and restores your working tree cleanly.
+Open **http://localhost:3000** in your browser.
+
+### Useful Scripts
+
+```bash
+npm run dev        # Start Next.js dev server on port 3000
+npm run typecheck  # Run TypeScript type check
+npm run test       # Run Vitest unit & service tests
+npm run build      # Production server build
+```

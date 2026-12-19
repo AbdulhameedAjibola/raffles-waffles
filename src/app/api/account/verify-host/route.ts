@@ -19,7 +19,7 @@ export async function GET() {
       );
     }
 
-    const verification = getHostVerification(user.id);
+    const verification = await getHostVerification(user.id);
     return NextResponse.json({
       verification,
       is_verified_host: user.is_verified_host,
@@ -41,7 +41,7 @@ export async function POST(request: Request) {
     }
 
     const body = await parseJsonBody<SubmitHostVerificationInput>(request);
-    const result = submitHostVerification(user.id, body);
+    const result = await submitHostVerification(user.id, body);
 
     return NextResponse.json(result, { status: 201 });
   } catch (err) {

@@ -18,7 +18,7 @@ export async function GET(request: Request) {
     const sort = (searchParams.get("sort") as RaffleSort | null) || undefined;
     const hostId = searchParams.get("hostId") || undefined;
 
-    const raffles = listRaffles({
+    const raffles = await listRaffles({
       category,
       status,
       search,
@@ -44,7 +44,7 @@ export async function POST(request: Request) {
     }
 
     const body = await parseJsonBody<CreateRaffleInput>(request);
-    const raffle = createRaffle(user.id, body);
+    const raffle = await createRaffle(user.id, body);
 
     return NextResponse.json({ raffle }, { status: 201 });
   } catch (err) {
