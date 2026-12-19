@@ -2,8 +2,9 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
+  LogOut,
   Menu,
   Moon,
   ShieldCheck,
@@ -32,8 +33,22 @@ function readRenderedTheme(): RenderedTheme {
 
 export function Navbar() {
   const pathname = usePathname();
+  const router = useRouter();
   const { user, loading, logout } = useAuth();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  const handleLogout = async () => {
+    setLoggingOut(true);
+    try {
+      await logout();
+      setMobileOpen(false);
+      router.push("/");
+      router.refresh();
+    } finally {
+      setLoggingOut(false);
+    }
+  };
   const [theme, setTheme] = useState<RenderedTheme>("light");
   const [mounted, setMounted] = useState(false);
 
@@ -168,13 +183,27 @@ export function Navbar() {
           </button>
 
           {!loading && user ? (
-            <Link
-              href="/dashboard"
-              className="hidden items-center gap-2 rounded-[10px] bg-accent-primary px-3.5 py-2 text-sm font-semibold text-accent-primary-fg transition-colors hover:bg-accent-primary-hover sm:inline-flex"
-            >
-              <User className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
-              <span>Dashboard</span>
-            </Link>
+            <div className="hidden items-center gap-2 sm:flex">
+              <Link
+                href="/dashboard"
+                className="inline-flex items-center gap-2 rounded-[10px] bg-accent-primary px-3.5 py-2 text-sm font-semibold text-accent-primary-fg transition-colors hover:bg-accent-primary-hover"
+              >
+                <User className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                <span>Dashboard</span>
+              </Link>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                disabled={loggingOut}
+                className="inline-flex items-center gap-1.5 rounded-[10px] border border-border-subtle bg-surface px-3 py-2 text-sm font-medium text-text-secondary transition-colors hover:border-border-strong hover:text-text-primary disabled:opacity-50"
+                title="Log out"
+              >
+                <LogOut className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                <span className="hidden lg:inline">
+                  {loggingOut ? "Logging out..." : "Log out"}
+                </span>
+              </button>
+            </div>
           ) : (
             <Link
               href="/login"
@@ -241,13 +270,11 @@ export function Navbar() {
                   </Link>
                   <button
                     type="button"
-                    onClick={async () => {
-                      await logout();
-                      setMobileOpen(false);
-                    }}
-                    className="rounded-[10px] border border-border-strong px-3.5 py-2 text-sm font-medium text-text-secondary"
+                    disabled={loggingOut}
+                    onClick={() => void handleLogout()}
+                    className="rounded-[10px] border border-border-strong px-3.5 py-2 text-sm font-medium text-text-secondary disabled:opacity-50"
                   >
-                    Sign out
+                    {loggingOut ? "Logging out..." : "Log out"}
                   </button>
                 </div>
               </div>
